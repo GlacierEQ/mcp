@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Laravel\Mcp\Exceptions\JsonRpcException;
+use Laravel\Mcp\Request;
 use Laravel\Mcp\Transport\JsonRpcRequest;
 
 it('can create a message from valid json', function (): void {
@@ -22,17 +23,6 @@ it('can create a message from valid json', function (): void {
         ->and($request->id)->toEqual(1)
         ->and($request->method)->toEqual('tools/call')
         ->and($request->params)->toEqual(['name' => 'echo', 'arguments' => ['message' => 'Hello, world!']]);
-});
-
-it('stores session id when provided', function (): void {
-    $sessionId = 'i-am-your-session-luke';
-    $request = JsonRpcRequest::from([
-        'jsonrpc' => '2.0',
-        'id' => 1,
-        'method' => 'tools/call',
-    ], $sessionId);
-
-    expect($request->sessionId)->toBe($sessionId);
 });
 
 it('throws exception for missing jsonrpc version', function (): void {
@@ -92,6 +82,25 @@ it('throws exception for non string method', function (): void {
         'method' => 123,
     ]);
 });
+
+it('throws exception for invalid params type', function (mixed $params): void {
+    $this->expectException(JsonRpcException::class);
+    $this->expectExceptionMessage('Invalid params: The [params] member must be an object.');
+    $this->expectExceptionCode(-32602);
+
+    JsonRpcRequest::from([
+        'jsonrpc' => '2.0',
+        'id' => 1,
+        'method' => 'tools/call',
+        'params' => $params,
+    ]);
+})->with([
+    'string' => ['invalid'],
+    'integer' => [1],
+    'boolean' => [true],
+    'null' => [null],
+    'list' => [[1, 2, 3]],
+]);
 
 it('defaults params to empty array and supports getters', function (): void {
     $request = JsonRpcRequest::from([
@@ -167,6 +176,27 @@ it('passes meta to Request object', function (): void {
     expect($request->meta())->toEqual(['requestId' => '456']);
 });
 
+it('throws exception for invalid arguments type', function (mixed $arguments): void {
+    $request = JsonRpcRequest::from([
+        'jsonrpc' => '2.0',
+        'id' => 1,
+        'method' => 'tools/call',
+        'params' => [
+            'name' => 'echo',
+            'arguments' => $arguments,
+        ],
+    ]);
+
+    expect(fn (): Request => $request->toRequest())
+        ->toThrow(JsonRpcException::class, 'Invalid params: The [arguments] member must be an object.', -32602);
+})->with([
+    'string' => ['invalid'],
+    'integer' => [1],
+    'boolean' => [true],
+    'null' => [null],
+    'list' => [[1, 2, 3]],
+]);
+
 it('serializes to an array with params when present', function (): void {
     $request = new JsonRpcRequest(1, 'tools/call', ['name' => 'echo']);
 
@@ -192,4 +222,68 @@ it('serializes to json', function (): void {
     $request = new JsonRpcRequest(3, 'ping', []);
 
     expect($request->toJson())->toEqual('{"jsonrpc":"2.0","id":3,"method":"ping"}');
+});
+
+it('mirrors the method into a header', function (): void {
+    $request = new JsonRpcRequest(1, 'tools/list', []);
+
+    expect($request->mirroredHeaders())->toEqual(['Mcp-Method' => 'tools/list'])
+        ->and($request->requiresName())->toBeFalse()
+        ->and($request->name())->toBeNull();
+});
+
+it('mirrors the named target into a header', function (string $method, string $key, string $value): void {
+    $request = new JsonRpcRequest(1, $method, [$key => $value]);
+
+    expect($request->mirroredHeaders())->toEqual([
+        'Mcp-Method' => $method,
+        'Mcp-Name' => $value,
+    ])
+        ->and($request->requiresName())->toBeTrue()
+        ->and($request->name())->toBe($value);
+})->with([
+    ['tools/call', 'name', 'get_weather'],
+    ['prompts/get', 'name', 'summarize'],
+    ['resources/read', 'uri', 'file:///projects/myapp/config.json'],
+]);
+
+it('encodes a mirrored name that is not header safe', function (): void {
+    $request = new JsonRpcRequest(1, 'tools/call', ['name' => 'Hello, 世界']);
+
+    expect($request->mirroredHeaders()['Mcp-Name'])->toBe('=?base64?SGVsbG8sIOS4lueVjA==?=');
+});
+
+it('omits the name header when the body carries no usable name', function (): void {
+    $request = new JsonRpcRequest(1, 'tools/call', ['name' => 123]);
+
+    expect($request->mirroredHeaders())->toEqual(['Mcp-Method' => 'tools/call'])
+        ->and($request->requiresName())->toBeTrue()
+        ->and($request->name())->toBeNull();
+});
+
+it('validates params and returns the validated data', function (): void {
+    $request = new JsonRpcRequest(1, 'tools/list', ['cursor' => 'abc']);
+
+    expect($request->validate(['cursor' => ['nullable', 'string']]))->toBe(['cursor' => 'abc']);
+});
+
+it('throws invalid params carrying the request id when validation fails', function (): void {
+    $request = new JsonRpcRequest(7, 'tools/list', ['cursor' => 1]);
+
+    try {
+        $request->validate(['cursor' => ['nullable', 'string']]);
+    } catch (JsonRpcException $jsonRpcException) {
+        expect($jsonRpcException->toJsonRpcResponse()->toArray())->toBe([
+            'jsonrpc' => '2.0',
+            'id' => 7,
+            'error' => [
+                'code' => -32602,
+                'message' => 'The cursor field must be a string.',
+            ],
+        ]);
+
+        return;
+    }
+
+    $this->fail('Expected a JsonRpcException.');
 });

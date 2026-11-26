@@ -5,26 +5,21 @@ declare(strict_types=1);
 namespace Laravel\Mcp\Server\Methods;
 
 use Generator;
-use Illuminate\Auth\Access\AuthorizationException;
-use Illuminate\Auth\AuthenticationException;
-use Illuminate\Container\Container;
-use Illuminate\Validation\ValidationException;
+use Laravel\Mcp\Enums\ErrorCode;
 use Laravel\Mcp\Exceptions\JsonRpcException;
-use Laravel\Mcp\Response;
-use Laravel\Mcp\ResponseFactory;
 use Laravel\Mcp\Server\Contracts\Errable;
 use Laravel\Mcp\Server\Contracts\Method;
-use Laravel\Mcp\Server\Methods\Concerns\InteractsWithResponses;
 use Laravel\Mcp\Server\ServerContext;
 use Laravel\Mcp\Server\Tool;
-use Laravel\Mcp\Support\ValidationMessages;
+use Laravel\Mcp\Server\ToolInvoker;
+use Laravel\Mcp\Support\MirroredParameters;
+use Laravel\Mcp\Transport\HeaderValue;
 use Laravel\Mcp\Transport\JsonRpcRequest;
 use Laravel\Mcp\Transport\JsonRpcResponse;
+use Symfony\Component\HttpFoundation\HeaderBag;
 
 class CallTool implements Errable, Method
 {
-    use InteractsWithResponses;
-
     /**
      * @return JsonRpcResponse|Generator<JsonRpcResponse>
      *
@@ -32,6 +27,10 @@ class CallTool implements Errable, Method
      */
     public function handle(JsonRpcRequest $request, ServerContext $context): Generator|JsonRpcResponse
     {
+        $request->validate([
+            'name' => ['nullable', 'string'],
+        ]);
+
         if (is_null($request->get('name'))) {
             throw new JsonRpcException(
                 'Missing [name] parameter.',
@@ -44,36 +43,44 @@ class CallTool implements Errable, Method
             ->tools()
             ->first(
                 fn ($tool): bool => $tool->name() === $request->params['name'],
-                fn () => throw new JsonRpcException(
+                fn (): never => throw new JsonRpcException(
                     "Tool [{$request->params['name']}] not found.",
                     -32602,
                     $request->id,
                 ));
 
-        try {
-            // @phpstan-ignore-next-line
-            $response = Container::getInstance()->call([$tool, 'handle']);
-        } catch (AuthenticationException|AuthorizationException $authException) {
-            $response = Response::error($authException->getMessage());
-        } catch (ValidationException $validationException) {
-            $response = Response::error(ValidationMessages::from($validationException));
+        if ($context->headers instanceof HeaderBag) {
+            $this->validateMirroredHeaders($tool, $request, $context->headers);
         }
 
-        return is_iterable($response)
-            ? $this->toJsonRpcStreamedResponse($request, $response, $this->serializable($tool))
-            : $this->toJsonRpcResponse($request, $response, $this->serializable($tool));
+        return (new ToolInvoker)->invoke($tool, $request);
     }
 
     /**
-     * @return callable(ResponseFactory): array<string, mixed>
+     * @throws JsonRpcException
      */
-    protected function serializable(Tool $tool): callable
+    protected function validateMirroredHeaders(Tool $tool, JsonRpcRequest $request, HeaderBag $headers): void
     {
-        return fn (ResponseFactory $factory): array => $factory->mergeStructuredContent(
-            $factory->mergeMeta([
-                'content' => $factory->responses()->map(fn (Response $response): array => $response->content()->toTool($tool))->all(),
-                'isError' => $factory->responses()->contains(fn (Response $response): bool => $response->isError()),
-            ])
-        );
+        $arguments = $request->get('arguments');
+        $arguments = is_array($arguments) ? $arguments : [];
+
+        foreach (MirroredParameters::fromSchema($tool->toArray()['inputSchema'] ?? [])->all() as $parameter) {
+            $header = trim((string) $headers->get($parameter->header()), " \t");
+            $value = $parameter->raw($arguments);
+
+            $mismatch = match (true) {
+                $value === null && $header === '' => null,
+                $value === null => "The [{$parameter->header()}] header is present but the request body has no [{$parameter->path}] argument.",
+                $header === '' => "The [{$parameter->header()}] header is required.",
+                ! HeaderValue::isSafe($header) => "The [{$parameter->header()}] header value contains invalid characters.",
+                $parameter->stringify($value) === null => "The [{$parameter->path}] argument is not a valid [{$parameter->type->value}].",
+                ! $parameter->matches($header, $value) => "The [{$parameter->header()}] header value does not match the request body value at [{$parameter->path}].",
+                default => null,
+            };
+
+            if ($mismatch !== null) {
+                throw new JsonRpcException("Header mismatch: {$mismatch}", ErrorCode::HEADER_MISMATCH->value, $request->id);
+            }
+        }
     }
 }

@@ -2,10 +2,15 @@
 
 declare(strict_types=1);
 
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Route;
+use Laravel\Mcp\Server\Http\Controllers\OAuthRegisterController;
 use Laravel\Mcp\Server\Registrar;
+use Laravel\Passport\Client;
 use Laravel\Passport\ClientRepository;
 use Laravel\Passport\Passport;
+use Tests\Fixtures\CustomPassportClient;
 use Tests\Fixtures\ExampleServer;
 
 function ensureMockClientRepository(): void
@@ -13,6 +18,82 @@ function ensureMockClientRepository(): void
     if (! class_exists(ClientRepository::class)) {
         require_once __DIR__.'/../../Fixtures/PassportClientRepository.php';
     }
+
+    if (! class_exists(Client::class)) {
+        require_once __DIR__.'/../../Fixtures/PassportClient.php';
+    }
+
+    if (! class_exists(Passport::class)) {
+        require_once __DIR__.'/../../Fixtures/PassportPassport.php';
+    }
+}
+
+afterEach(function (): void {
+    if (class_exists(Passport::class)) {
+        Passport::useClientModel(Client::class);
+    }
+});
+
+function createOauthClientsTable(bool $withScopesColumn, ?string $scopesDefault = null, array $metadataColumns = []): void
+{
+    $model = Passport::client();
+    $schema = $model->getConnection()->getSchemaBuilder();
+
+    $schema->dropIfExists($model->getTable());
+    $schema->create($model->getTable(), function (Blueprint $table) use ($withScopesColumn, $scopesDefault, $metadataColumns): void {
+        $table->string('id')->primary();
+        $table->string('name');
+        $table->json('grant_types');
+        $table->json('redirect_uris');
+
+        foreach ($metadataColumns as $column) {
+            $table->text($column)->nullable();
+        }
+
+        if ($withScopesColumn && $scopesDefault !== null) {
+            $table->json('scopes')->default($scopesDefault);
+        } elseif ($withScopesColumn) {
+            $table->json('scopes')->nullable();
+        }
+    });
+}
+
+function databaseClientRepository(?array $initialScopes = null): object
+{
+    return new class($initialScopes)
+    {
+        public Model $client;
+
+        public function __construct(protected ?array $initialScopes = null) {}
+
+        public function createAuthorizationCodeGrantClient(string $name, array $redirectUris, bool $confidential = true, $user = null, bool $enableDeviceFlow = false): Model
+        {
+            $client = Passport::client()->forceFill([
+                'id' => 'test-client-id',
+                'name' => $name,
+                'grant_types' => ['authorization_code'],
+                'redirect_uris' => $redirectUris,
+                ...($this->initialScopes === null ? [] : ['scopes' => $this->initialScopes]),
+            ]);
+            $client->save();
+
+            return $this->client = $client;
+        }
+    };
+}
+
+function prepareOauthRegistration(array $metadataColumns = ['logo_uri', 'client_uri'], string $clientModel = Client::class): object
+{
+    ensureMockClientRepository();
+    config()->set('database.connections.clients', ['driver' => 'sqlite', 'database' => ':memory:']);
+    Passport::useClientModel($clientModel);
+    createOauthClientsTable(withScopesColumn: false, metadataColumns: $metadataColumns);
+
+    $repository = databaseClientRepository();
+    app()->instance(ClientRepository::class, $repository);
+    (new Registrar)->oauthRoutes();
+
+    return $repository;
 }
 
 it('registers a local server and retrieves it', function (): void {
@@ -165,6 +246,19 @@ it('does not override an existing exact oauth protected resource route', functio
     ]);
 });
 
+it('resolves the nested protected resource path when a route parameter precedes it', function (): void {
+    Route::group(['domain' => '{account}.example.com'], function (): void {
+        (new Registrar)->oauthRoutes();
+    });
+
+    $response = $this->getJson('http://tenant.example.com/.well-known/oauth-protected-resource/mcp/server');
+
+    $response->assertStatus(200);
+    $response->assertJson([
+        'resource' => 'http://tenant.example.com/mcp/server',
+    ]);
+});
+
 it('adds mcp scope when passport is available', function (): void {
     if (! class_exists(Passport::class)) {
         require_once __DIR__.'/../../Fixtures/PassportPassport.php';
@@ -221,12 +315,285 @@ it('handles oauth registration endpoint', function (): void {
     ]);
 });
 
-it('requires an oauth client name for registration', function (): void {
+it('ignores registration metadata when the client is not an eloquent model', function (): void {
+    ensureMockClientRepository();
+    (new Registrar)->oauthRoutes();
+    $this->app->instance(ClientRepository::class, new ClientRepository);
+
+    $this->postJson('/oauth/register', [
+        'redirect_uris' => ['http://localhost:3000/callback'],
+        'logo_uri' => 'https://example.com/logo.png',
+        'client_uri' => 'https://example.com',
+    ])->assertCreated()->assertJsonMissingPath('logo_uri')->assertJsonMissingPath('client_uri');
+});
+
+it('persists and returns supported registration metadata', function (array $expected): void {
+    config()->set('passport.connection', 'clients');
+    $repository = prepareOauthRegistration(metadataColumns: array_keys($expected));
+
+    $response = $this->postJson('/oauth/register', [
+        'redirect_uris' => ['https://example.com/callback'],
+        'logo_uri' => 'https://example.com/logo.png',
+        'client_uri' => 'http://example.com',
+    ])->assertCreated();
+
+    expect($response->collect()->only(['logo_uri', 'client_uri'])->all())->toBe($expected)
+        ->and($repository->client->fresh()->only(array_keys($expected)))->toBe($expected);
+})->with([
+    'both columns' => [['logo_uri' => 'https://example.com/logo.png', 'client_uri' => 'http://example.com']],
+    'logo only' => [['logo_uri' => 'https://example.com/logo.png']],
+    'website only' => [['client_uri' => 'http://example.com']],
+    'neither column' => [[]],
+]);
+
+it('omits missing or null registration metadata from the response', function (array $metadata): void {
+    $repository = prepareOauthRegistration();
+
+    $this->postJson('/oauth/register', [
+        'redirect_uris' => ['https://example.com/callback'],
+        ...$metadata,
+    ])->assertCreated()->assertJsonMissingPath('logo_uri')->assertJsonMissingPath('client_uri');
+
+    expect($repository->client->fresh()->only(['logo_uri', 'client_uri']))
+        ->toBe(['logo_uri' => null, 'client_uri' => null]);
+})->with([
+    'omitted' => [[]],
+    'null' => [['logo_uri' => null, 'client_uri' => null]],
+]);
+
+it('rejects invalid registration metadata before creating a client', function (string $attribute, mixed $value): void {
+    prepareOauthRegistration();
+
+    $this->postJson('/oauth/register', [
+        'redirect_uris' => ['https://example.com/callback'],
+        $attribute => $value,
+    ])->assertBadRequest()->assertJson(['error' => 'invalid_client_metadata']);
+
+    $this->assertDatabaseCount('oauth_clients', 0);
+})->with(['logo_uri', 'client_uri'])->with([
+    'invalid URL' => ['not-a-url'],
+    'unsupported scheme' => ['ftp://example.com/logo.png'],
+    'non-string' => [['https://example.com']],
+    'too long' => ['https://example.com/'.str_repeat('a', 2030)],
+]);
+
+it('rejects non-string redirect URIs before creating a client', function (): void {
+    prepareOauthRegistration();
+
+    $this->postJson('/oauth/register', [
+        'redirect_uris' => [42],
+    ])->assertBadRequest()->assertJson(['error' => 'invalid_redirect_uri']);
+
+    $this->assertDatabaseCount('oauth_clients', 0);
+});
+
+it('rejects too many or too long redirect URIs before creating a client', function (array $redirectUris): void {
+    prepareOauthRegistration();
+
+    $this->postJson('/oauth/register', [
+        'redirect_uris' => $redirectUris,
+    ])->assertBadRequest()->assertJson(['error' => 'invalid_redirect_uri']);
+
+    $this->assertDatabaseCount('oauth_clients', 0);
+})->with([
+    'too many' => [array_map(fn (int $i): string => "https://example.com/callback/{$i}", range(1, 11))],
+    'too long' => [['https://example.com/'.str_repeat('a', 1005)]],
+]);
+
+it('accepts up to ten redirect URIs', function (): void {
+    prepareOauthRegistration();
+
+    $this->postJson('/oauth/register', [
+        'redirect_uris' => array_map(fn (int $i): string => "https://example.com/callback/{$i}", range(1, 10)),
+    ])->assertCreated();
+});
+
+it('keeps redirect errors ahead of metadata errors', function (): void {
+    prepareOauthRegistration();
+
+    $this->postJson('/oauth/register', [
+        'redirect_uris' => ['not-a-url'],
+        'logo_uri' => 'not-a-url',
+    ])->assertBadRequest()->assertExactJson([
+        'error' => 'invalid_redirect_uri',
+        'error_description' => 'redirect_uris.0 is not a valid URL.',
+    ]);
+});
+
+it('describes the redirect error when an earlier rule also fails', function (): void {
+    prepareOauthRegistration();
+
+    $this->postJson('/oauth/register', [
+        'client_name' => 123,
+        'redirect_uris' => ['not-a-url'],
+    ])->assertBadRequest()->assertExactJson([
+        'error' => 'invalid_redirect_uri',
+        'error_description' => 'redirect_uris.0 is not a valid URL.',
+    ]);
+});
+
+it('renders client metadata on the authorize view', function (array $metadataColumns, array $attributes, array $expected, array $missing): void {
+    $this->withoutVite();
+    prepareOauthRegistration(metadataColumns: $metadataColumns);
+    Route::post('oauth/authorize', fn (): null => null)->name('passport.authorizations.approve');
+    Route::delete('oauth/authorize', fn (): null => null)->name('passport.authorizations.deny');
+    Model::preventAccessingMissingAttributes();
+
+    $client = Passport::client()->forceFill(['id' => 'client-id', 'name' => 'Example', 'grant_types' => [], 'redirect_uris' => [], ...$attributes]);
+    $client->save();
+
+    $html = view('mcp::authorize', [
+        'client' => $client->fresh(),
+        'user' => (object) ['email' => 'user@example.com'],
+        'scopes' => [],
+        'authToken' => 'token',
+        'appearance' => 'light',
+    ])->render();
+
+    Model::preventAccessingMissingAttributes(false);
+
+    foreach ($expected as $fragment) {
+        expect($html)->toContain($fragment);
+    }
+
+    foreach ($missing as $fragment) {
+        expect($html)->not->toContain($fragment);
+    }
+})->with([
+    'with metadata' => [
+        ['logo_uri', 'client_uri'],
+        ['logo_uri' => 'https://example.com/logo.png', 'client_uri' => 'https://example.com'],
+        ['<img src="https://example.com/logo.png"', '<a href="https://example.com"'],
+        ['h-12 w-12 text-primary'],
+    ],
+    'without columns' => [
+        [],
+        [],
+        ['h-12 w-12 text-primary'],
+        ['<img', '<a href='],
+    ],
+]);
+
+it('returns metadata transformed by a custom client model', function (): void {
+    $repository = prepareOauthRegistration(clientModel: CustomPassportClient::class);
+
+    $this->postJson('/oauth/register', [
+        'redirect_uris' => ['https://example.com/callback'],
+        'logo_uri' => 'https://example.com/LOGO.png',
+    ])->assertCreated()->assertJsonPath('logo_uri', 'https://example.com/logo.png');
+
+    expect($repository->client->fresh()->logo_uri)->toBe('https://example.com/logo.png');
+});
+
+it('persists the advertised mcp scope when passport clients are scope-restricted by default', function (): void {
+    ensureMockClientRepository();
+
+    createOauthClientsTable(withScopesColumn: true, scopesDefault: '[]');
+    $clientRepository = databaseClientRepository();
+    $registrar = new Registrar;
+    $registrar->oauthRoutes();
+
+    $this->app->instance(ClientRepository::class, $clientRepository);
+
+    $response = $this->postJson('/oauth/register', [
+        'client_name' => 'Test Client',
+        'redirect_uris' => ['http://localhost:3000/callback'],
+    ]);
+
+    $response->assertStatus(201);
+    $response->assertJson(['scope' => 'mcp:use']);
+
+    expect($clientRepository->client->fresh()?->scopes)->toBe(['mcp:use']);
+});
+
+it('preserves scopes granted at creation when persisting the mcp scope', function (): void {
+    ensureMockClientRepository();
+
+    createOauthClientsTable(withScopesColumn: true);
+    $clientRepository = databaseClientRepository(initialScopes: ['custom:scope']);
+    $registrar = new Registrar;
+    $registrar->oauthRoutes();
+
+    $this->app->instance(ClientRepository::class, $clientRepository);
+
+    $response = $this->postJson('/oauth/register', [
+        'client_name' => 'Test Client',
+        'redirect_uris' => ['http://localhost:3000/callback'],
+    ]);
+
+    $response->assertStatus(201);
+
+    expect($clientRepository->client->fresh()?->scopes)->toBe(['custom:scope', 'mcp:use']);
+});
+
+it('does not duplicate the mcp scope when it was already granted at creation', function (): void {
+    ensureMockClientRepository();
+
+    createOauthClientsTable(withScopesColumn: true);
+    $clientRepository = databaseClientRepository(initialScopes: ['mcp:use']);
+    $registrar = new Registrar;
+    $registrar->oauthRoutes();
+
+    $this->app->instance(ClientRepository::class, $clientRepository);
+
+    $response = $this->postJson('/oauth/register', [
+        'client_name' => 'Test Client',
+        'redirect_uris' => ['http://localhost:3000/callback'],
+    ]);
+
+    $response->assertStatus(201);
+
+    expect($clientRepository->client->fresh()?->scopes)->toBe(['mcp:use']);
+});
+
+it('leaves passport clients unrestricted when the scopes value is null', function (): void {
+    ensureMockClientRepository();
+
+    createOauthClientsTable(withScopesColumn: true);
+    $clientRepository = databaseClientRepository();
+    $registrar = new Registrar;
+    $registrar->oauthRoutes();
+
+    $this->app->instance(ClientRepository::class, $clientRepository);
+
+    $response = $this->postJson('/oauth/register', [
+        'client_name' => 'Test Client',
+        'redirect_uris' => ['http://localhost:3000/callback'],
+    ]);
+
+    $response->assertStatus(201);
+    $response->assertJson(['scope' => 'mcp:use']);
+
+    expect($clientRepository->client->fresh()?->scopes)->toBeNull();
+});
+
+it('leaves passport clients unrestricted when client scopes are not enabled', function (): void {
+    ensureMockClientRepository();
+
+    createOauthClientsTable(withScopesColumn: false);
+    $clientRepository = databaseClientRepository();
+    $registrar = new Registrar;
+    $registrar->oauthRoutes();
+
+    $this->app->instance(ClientRepository::class, $clientRepository);
+
+    $response = $this->postJson('/oauth/register', [
+        'client_name' => 'Test Client',
+        'redirect_uris' => ['http://localhost:3000/callback'],
+    ]);
+
+    $response->assertStatus(201);
+    $response->assertJson(['scope' => 'mcp:use']);
+
+    expect($clientRepository->client->fresh()?->getAttributes())->not->toHaveKey('scopes');
+});
+
+it('falls back to the redirect host when no client name is provided', function (): void {
     $clientRepository = new class
     {
         public ?string $capturedName = null;
 
-        public function createAuthorizationCodeGrantClient(string $name, array $redirectUris, bool $confidential = true, $user = null, bool $enableDeviceFlow = false)
+        public function createAuthorizationCodeGrantClient(string $name, array $redirectUris, bool $confidential = true, $user = null, bool $enableDeviceFlow = false): stdClass
         {
             $this->capturedName = $name;
 
@@ -244,7 +611,25 @@ it('requires an oauth client name for registration', function (): void {
     $this->app->instance(ClientRepository::class, $clientRepository);
 
     $response = $this->postJson('/oauth/register', [
-        'redirect_uris' => ['http://localhost:3000/callback'],
+        'redirect_uris' => ['https://example.com/callback'],
+    ]);
+
+    $response->assertStatus(201);
+
+    expect($clientRepository->capturedName)->toBe('example.com');
+});
+
+it('returns invalid_client_metadata when client metadata is invalid', function (): void {
+    ensureMockClientRepository();
+
+    $registrar = new Registrar;
+    $registrar->oauthRoutes();
+
+    $this->app->instance(ClientRepository::class, new ClientRepository);
+
+    $response = $this->postJson('/oauth/register', [
+        'client_name' => str_repeat('a', 256),
+        'redirect_uris' => ['https://example.com/callback'],
     ]);
 
     $response->assertStatus(400);
@@ -253,12 +638,44 @@ it('requires an oauth client name for registration', function (): void {
     ]);
 });
 
+it('preserves a falsy client name for oauth registration', function (): void {
+    $clientRepository = new class
+    {
+        public ?string $capturedName = null;
+
+        public function createAuthorizationCodeGrantClient(string $name, array $redirectUris, bool $confidential = true, $user = null, bool $enableDeviceFlow = false): stdClass
+        {
+            $this->capturedName = $name;
+
+            return (object) [
+                'id' => 'test-client-id',
+                'grant_types' => ['authorization_code'],
+                'redirect_uris' => $redirectUris,
+            ];
+        }
+    };
+
+    $registrar = new Registrar;
+    $registrar->oauthRoutes();
+
+    $this->app->instance(ClientRepository::class, $clientRepository);
+
+    $response = $this->postJson('/oauth/register', [
+        'client_name' => '0',
+        'redirect_uris' => ['https://example.com/callback'],
+    ]);
+
+    $response->assertStatus(201);
+
+    expect($clientRepository->capturedName)->toBe('0');
+});
+
 it('falls back to the legacy name field for oauth registration', function (): void {
     $clientRepository = new class
     {
         public ?string $capturedName = null;
 
-        public function createAuthorizationCodeGrantClient(string $name, array $redirectUris, bool $confidential = true, $user = null, bool $enableDeviceFlow = false)
+        public function createAuthorizationCodeGrantClient(string $name, array $redirectUris, bool $confidential = true, $user = null, bool $enableDeviceFlow = false): stdClass
         {
             $this->capturedName = $name;
 
@@ -290,7 +707,7 @@ it('prefers client_name over name for oauth registration', function (): void {
     {
         public ?string $capturedName = null;
 
-        public function createAuthorizationCodeGrantClient(string $name, array $redirectUris, bool $confidential = true, $user = null, bool $enableDeviceFlow = false)
+        public function createAuthorizationCodeGrantClient(string $name, array $redirectUris, bool $confidential = true, $user = null, bool $enableDeviceFlow = false): stdClass
         {
             $this->capturedName = $name;
 
@@ -406,6 +823,31 @@ it('does not allow non-localhost URLs when localhost is in redirect_domains', fu
     $response->assertStatus(400);
 });
 
+it('rejects redirect URIs with userinfo', function (string $uri, array $domains): void {
+    ensureMockClientRepository();
+
+    $registrar = new Registrar;
+    $registrar->oauthRoutes();
+
+    config()->set('mcp.redirect_domains', $domains);
+
+    $this->app->instance(ClientRepository::class, new ClientRepository);
+
+    $response = $this->postJson('/oauth/register', [
+        'client_name' => 'Test Client',
+        'redirect_uris' => [$uri],
+    ]);
+
+    $response->assertStatus(400)
+        ->assertJson(['error' => 'invalid_redirect_uri']);
+})->with([
+    ['http://localhost:53123@evil.example/cb', ['https://example.com', 'http://localhost']],
+    ['http://127.0.0.1:1@evil.example/cb', ['https://example.com', 'http://127.0.0.1']],
+    ['http://localhost@evil.example/cb', ['https://example.com', 'http://localhost']],
+    ['https://example.com@evil.example/cb', ['https://example.com']],
+    ['https://user:pass@example.com/cb', ['*']],
+]);
+
 it('does not allow https localhost URLs via localhost redirect domain', function (): void {
     ensureMockClientRepository();
 
@@ -502,6 +944,7 @@ it('handles oauth discovery with multi-segment paths', function (): void {
         'response_types_supported' => ['code'],
         'code_challenge_methods_supported' => ['S256'],
         'grant_types_supported' => ['authorization_code', 'refresh_token'],
+        'token_endpoint_auth_methods_supported' => ['none', 'client_secret_basic', 'client_secret_post'],
     ]);
 });
 
@@ -699,10 +1142,67 @@ it('returns json validation errors even without Accept application/json header',
     $this->app->instance(ClientRepository::class, new ClientRepository);
 
     $response = $this->post('/oauth/register', [
-        'redirect_uris' => ['http://localhost:3000/callback'],
+        'redirect_uris' => ['not-a-valid-url'],
     ], ['Accept' => '*/*']);
 
     $response->assertStatus(400);
     $response->assertHeader('Content-Type', 'application/json');
     $response->assertJsonStructure(['error', 'error_description']);
+});
+
+it('does not register the client registration route when registration is disabled', function (): void {
+    (new Registrar)->oauthRoutes(registration: false);
+
+    $this->postJson('/oauth/register', [
+        'client_name' => 'Test Client',
+        'redirect_uris' => ['https://example.com/callback'],
+    ])->assertNotFound();
+});
+
+it('omits the registration endpoint from the metadata when registration is disabled', function (string $uri): void {
+    Route::get('/oauth/authorize')->name('passport.authorizations.authorize');
+    Route::post('/oauth/token')->name('passport.token');
+
+    (new Registrar)->oauthRoutes(registration: false);
+
+    $response = $this->getJson($uri);
+
+    $response->assertStatus(200);
+    $response->assertJsonMissingPath('registration_endpoint');
+    $response->assertJson([
+        'issuer' => url('/'),
+        'authorization_endpoint' => url('/oauth/authorize'),
+        'token_endpoint' => url('/oauth/token'),
+        'scopes_supported' => ['mcp:use'],
+        'token_endpoint_auth_methods_supported' => ['none', 'client_secret_basic', 'client_secret_post'],
+    ]);
+})->with([
+    '/.well-known/oauth-authorization-server',
+    '/.well-known/oauth-authorization-server/mcp/weather',
+]);
+
+it('advertises the registration endpoint under a custom prefix', function (): void {
+    Route::get('/oauth/authorize')->name('passport.authorizations.authorize');
+    Route::post('/oauth/token')->name('passport.token');
+
+    (new Registrar)->oauthRoutes('custom-oauth');
+
+    $this->getJson('/.well-known/oauth-authorization-server')
+        ->assertOk()
+        ->assertJsonPath('registration_endpoint', url('custom-oauth/register'));
+});
+
+it('advertises a custom registration route when registration is disabled', function (): void {
+    Route::get('/oauth/authorize')->name('passport.authorizations.authorize');
+    Route::post('/oauth/token')->name('passport.token');
+
+    (new Registrar)->oauthRoutes(registration: false);
+
+    Route::post('/clients/register', OAuthRegisterController::class)
+        ->middleware('throttle:60,1')
+        ->name('mcp.oauth.register');
+
+    $this->getJson('/.well-known/oauth-authorization-server')
+        ->assertStatus(200)
+        ->assertJsonPath('registration_endpoint', url('clients/register'));
 });

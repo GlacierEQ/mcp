@@ -7,8 +7,8 @@ namespace Laravel\Mcp\Server\Methods;
 use Generator;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Container\BindingResolutionException;
-use Illuminate\Validation\ValidationException;
 use InvalidArgumentException;
+use Laravel\Mcp\Enums\ErrorCode;
 use Laravel\Mcp\Exceptions\JsonRpcException;
 use Laravel\Mcp\Request;
 use Laravel\Mcp\Response;
@@ -20,7 +20,6 @@ use Laravel\Mcp\Server\Methods\Concerns\InteractsWithResponses;
 use Laravel\Mcp\Server\Methods\Concerns\ResolvesResources;
 use Laravel\Mcp\Server\Resource;
 use Laravel\Mcp\Server\ServerContext;
-use Laravel\Mcp\Support\ValidationMessages;
 use Laravel\Mcp\Transport\JsonRpcRequest;
 use Laravel\Mcp\Transport\JsonRpcResponse;
 
@@ -36,19 +35,24 @@ class ReadResource implements Method
      */
     public function handle(JsonRpcRequest $request, ServerContext $context): Generator|JsonRpcResponse
     {
+        $request->validate([
+            'uri' => ['nullable', 'string'],
+        ]);
+
         $uri = $request->get('uri');
 
         try {
             $resource = $this->resolveResource($uri, $context);
         } catch (InvalidArgumentException $invalidArgumentException) {
-            throw new JsonRpcException($invalidArgumentException->getMessage(), -32002, $request->id);
+            throw new JsonRpcException(
+                $invalidArgumentException->getMessage(),
+                ErrorCode::INVALID_PARAMS->value,
+                $request->id,
+                is_string($uri) && $uri !== '' ? ['uri' => $uri] : null,
+            );
         }
 
-        try {
-            $response = $this->invokeResource($resource, $uri);
-        } catch (ValidationException $validationException) {
-            $response = Response::error('Invalid params: '.ValidationMessages::from($validationException));
-        }
+        $response = $this->callHandler(fn (): mixed => $this->invokeResource($resource, $uri), $request);
 
         return is_iterable($response)
             ? $this->toJsonRpcStreamedResponse($request, $response, $this->serializable($resource, $uri))
@@ -57,7 +61,6 @@ class ReadResource implements Method
 
     /**
      * @throws BindingResolutionException
-     * @throws ValidationException
      */
     protected function invokeResource(Resource $resource, string $uri): mixed
     {

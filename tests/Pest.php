@@ -1,21 +1,36 @@
 <?php
 
 use Illuminate\Filesystem\Filesystem;
+use Illuminate\Http\Client\ResponseSequence;
+use Illuminate\Support\Facades\Http;
+use Laravel\Mcp\Client\OAuth\AuthServerDiscovery;
+use Laravel\Mcp\Server\Middleware\AddWwwAuthenticateHeader;
 use Tests\Fixtures\ArrayTransport;
 use Tests\Fixtures\ExampleServer;
 use Tests\TestCase;
 
 uses(TestCase::class)
     ->beforeEach(function (): void {
-        $directory = app_path('Mcp');
-        $filesystem = new Filesystem;
-
-        if ($filesystem->isDirectory($directory)) {
-            $filesystem->deleteDirectory($directory);
-        }
-
         config()->set('app.debug', true);
+        config()->set('cache.default', 'array');
+
+        AuthServerDiscovery::resolveHostsUsing(fn (string $host): array => ['93.184.216.34']);
+    })
+    ->afterEach(function (): void {
+        AuthServerDiscovery::resolveHostsUsing(null);
+        AddWwwAuthenticateHeader::resolveResourceMetadataUrlUsing(null);
     })->in('Unit', 'Feature');
+
+uses()->beforeEach(function (): void {
+    $this->beforeApplicationDestroyed(lockSharedFilesystem());
+
+    $directory = app_path('Mcp');
+    $filesystem = new Filesystem;
+
+    if ($filesystem->isDirectory($directory)) {
+        $filesystem->deleteDirectory($directory);
+    }
+})->in('Feature/Console');
 
 /*
 |--------------------------------------------------------------------------
@@ -41,6 +56,31 @@ expect()->extend('toBeOne', fn () => $this->toBe(1));
 |
 */
 
+function protocolMeta(): array
+{
+    return [
+        'io.modelcontextprotocol/protocolVersion' => '2026-07-28',
+        'io.modelcontextprotocol/clientCapabilities' => [],
+    ];
+}
+
+function mcpHeaders(array $message): array
+{
+    $params = $message['params'] ?? [];
+
+    $name = match ($message['method']) {
+        'tools/call', 'prompts/get' => $params['name'] ?? null,
+        'resources/read' => $params['uri'] ?? null,
+        default => null,
+    };
+
+    return array_filter([
+        'MCP-Protocol-Version' => '2026-07-28',
+        'Mcp-Method' => $message['method'],
+        'Mcp-Name' => $name,
+    ], fn (?string $value): bool => $value !== null);
+}
+
 function initializeMessage(): array
 {
     return [
@@ -51,19 +91,24 @@ function initializeMessage(): array
     ];
 }
 
-function expectedInitializeResponse(): array
+function discoverMessage(): array
+{
+    return [
+        'jsonrpc' => '2.0',
+        'id' => 456,
+        'method' => 'server/discover',
+        'params' => [
+            '_meta' => protocolMeta(),
+        ],
+    ];
+}
+
+function expectedDiscoverResponse(): array
 {
     $server = new ExampleServer(new ArrayTransport);
 
-    [
-        $capabilities,
-        $name,
-        $version,
-        $instructions,
-    ] = (fn (): array => [
+    [$capabilities, $instructions] = (fn (): array => [
         $this->capabilities,
-        $this->name,
-        $this->version,
         $this->instructions,
     ])->call($server);
 
@@ -71,15 +116,89 @@ function expectedInitializeResponse(): array
         'jsonrpc' => '2.0',
         'id' => 456,
         'result' => [
-            'protocolVersion' => '2025-11-25',
+            'resultType' => 'complete',
+            'ttlMs' => 0,
+            'cacheScope' => 'private',
+            'supportedVersions' => ['2026-07-28'],
             'capabilities' => $capabilities,
-            'serverInfo' => [
-                'name' => $name,
-                'version' => $version,
-            ],
             'instructions' => $instructions,
+            '_meta' => [
+                'io.modelcontextprotocol/serverInfo' => [
+                    'name' => 'Laravel MCP Server',
+                    'version' => '0.0.1',
+                ],
+            ],
         ],
     ];
+}
+
+function initializeResponse(int $id = 1, string $version = '2025-11-25'): string
+{
+    return json_encode([
+        'jsonrpc' => '2.0',
+        'id' => $id,
+        'result' => [
+            'protocolVersion' => $version,
+            'capabilities' => new stdClass,
+            'serverInfo' => ['name' => 'Test Server', 'version' => '1.0.0'],
+        ],
+    ]);
+}
+
+/**
+ * @param  array<int, string>  $supportedVersions
+ */
+function discoverResponse(int $id = 1, array $supportedVersions = ['2026-07-28']): string
+{
+    return json_encode([
+        'jsonrpc' => '2.0',
+        'id' => $id,
+        'result' => [
+            'resultType' => 'complete',
+            'supportedVersions' => $supportedVersions,
+            'capabilities' => ['tools' => ['listChanged' => false]],
+            'instructions' => 'Be nice.',
+            '_meta' => [
+                'io.modelcontextprotocol/serverInfo' => ['name' => 'Test Server', 'version' => '1.0.0'],
+            ],
+        ],
+    ]);
+}
+
+function legacyEndpoint(): ResponseSequence
+{
+    return Http::fakeSequence()->push('Bad Request', 400);
+}
+
+function methodNotFoundResponse(int $id = 1): string
+{
+    return json_encode([
+        'jsonrpc' => '2.0',
+        'id' => $id,
+        'error' => ['code' => -32601, 'message' => 'Method not found.'],
+    ]);
+}
+
+function toolCallResponse(int $id, string $text): string
+{
+    return (string) json_encode([
+        'jsonrpc' => '2.0',
+        'id' => $id,
+        'result' => [
+            'resultType' => 'complete',
+            'content' => [['type' => 'text', 'text' => $text]],
+            'isError' => false,
+        ],
+    ]);
+}
+
+function pingResponse(int $id): string
+{
+    return json_encode([
+        'jsonrpc' => '2.0',
+        'id' => $id,
+        'result' => new stdClass,
+    ]);
 }
 
 function listToolsMessage(): array
@@ -88,6 +207,9 @@ function listToolsMessage(): array
         'jsonrpc' => '2.0',
         'id' => 1,
         'method' => 'tools/list',
+        'params' => [
+            '_meta' => protocolMeta(),
+        ],
     ];
 }
 
@@ -97,6 +219,9 @@ function expectedListToolsResponse(): array
         'jsonrpc' => '2.0',
         'id' => 1,
         'result' => [
+            'resultType' => 'complete',
+            'ttlMs' => 0,
+            'cacheScope' => 'private',
             'tools' => [
                 [
                     'name' => 'say-hi-tool',
@@ -111,7 +236,7 @@ function expectedListToolsResponse(): array
                         ],
                         'required' => ['name'],
                     ],
-                    'annotations' => [],
+                    'annotations' => ['title' => 'Say Hi Tool'],
                     'title' => 'Say Hi Tool',
                 ],
                 [
@@ -127,8 +252,14 @@ function expectedListToolsResponse(): array
                         ],
                         'required' => ['count'],
                     ],
-                    'annotations' => [],
+                    'annotations' => ['title' => 'Streaming Tool'],
                     'title' => 'Streaming Tool',
+                ],
+            ],
+            '_meta' => [
+                'io.modelcontextprotocol/serverInfo' => [
+                    'name' => 'Laravel MCP Server',
+                    'version' => '0.0.1',
                 ],
             ],
         ],
@@ -141,6 +272,9 @@ function listResourcesMessage(): array
         'jsonrpc' => '2.0',
         'id' => 1,
         'method' => 'resources/list',
+        'params' => [
+            '_meta' => protocolMeta(),
+        ],
     ];
 }
 
@@ -150,6 +284,9 @@ function expectedListResourcesResponse(): array
         'jsonrpc' => '2.0',
         'id' => 1,
         'result' => [
+            'resultType' => 'complete',
+            'ttlMs' => 0,
+            'cacheScope' => 'private',
             'resources' => [
                 [
                     'name' => 'last-log-line-resource',
@@ -173,6 +310,12 @@ function expectedListResourcesResponse(): array
                     'mimeType' => 'video/mp4',
                 ],
             ],
+            '_meta' => [
+                'io.modelcontextprotocol/serverInfo' => [
+                    'name' => 'Laravel MCP Server',
+                    'version' => '0.0.1',
+                ],
+            ],
         ],
     ];
 }
@@ -188,18 +331,34 @@ function callToolMessage(): array
             'arguments' => [
                 'name' => 'John Doe',
             ],
+            '_meta' => protocolMeta(),
         ],
     ];
 }
 
-function readResourceMessage(): array
+function mirroredHeaderToolMessage(array $arguments): array
+{
+    return [
+        'jsonrpc' => '2.0',
+        'id' => 7,
+        'method' => 'tools/call',
+        'params' => [
+            'name' => 'mirrored-header-tool',
+            'arguments' => $arguments,
+            '_meta' => protocolMeta(),
+        ],
+    ];
+}
+
+function readResourceMessage(string $uri = 'file://resources/last-log-line-resource'): array
 {
     return [
         'jsonrpc' => '2.0',
         'id' => 123,
         'method' => 'resources/read',
         'params' => [
-            'uri' => 'file://resources/last-log-line-resource',
+            'uri' => $uri,
+            '_meta' => protocolMeta(),
         ],
     ];
 }
@@ -210,20 +369,21 @@ function expectedReadResourceResponse(): array
         'jsonrpc' => '2.0',
         'id' => 123,
         'result' => [
+            'resultType' => 'complete',
+            'ttlMs' => 0,
+            'cacheScope' => 'private',
             'contents' => [[
                 'text' => '2025-07-02 12:00:00 Error: Something went wrong.',
                 'uri' => 'file://resources/last-log-line-resource',
                 'mimeType' => 'text/plain',
             ]],
+            '_meta' => [
+                'io.modelcontextprotocol/serverInfo' => [
+                    'name' => 'Laravel MCP Server',
+                    'version' => '0.0.1',
+                ],
+            ],
         ],
-    ];
-}
-
-function initializeNotificationMessage(): array
-{
-    return [
-        'jsonrpc' => '2.0',
-        'method' => 'notifications/initialized',
     ];
 }
 
@@ -233,30 +393,19 @@ function expectedCallToolResponse(): array
         'jsonrpc' => '2.0',
         'id' => 1,
         'result' => [
+            'resultType' => 'complete',
             'content' => [[
                 'type' => 'text',
                 'text' => 'Hello, John Doe!',
             ]],
             'isError' => false,
+            '_meta' => [
+                'io.modelcontextprotocol/serverInfo' => [
+                    'name' => 'Laravel MCP Server',
+                    'version' => '0.0.1',
+                ],
+            ],
         ],
-    ];
-}
-
-function pingMessage(): array
-{
-    return [
-        'jsonrpc' => '2.0',
-        'id' => 789,
-        'method' => 'ping',
-    ];
-}
-
-function expectedPingResponse(): array
-{
-    return [
-        'jsonrpc' => '2.0',
-        'id' => 789,
-        'result' => [],
     ];
 }
 
@@ -271,6 +420,7 @@ function callStreamingToolMessage(int $count = 2): array
             'arguments' => [
                 'count' => $count,
             ],
+            '_meta' => protocolMeta(),
         ],
     ];
 }
@@ -291,8 +441,15 @@ function expectedStreamingToolResponse(int $count = 2): array
         'jsonrpc' => '2.0',
         'id' => 2,
         'result' => [
+            'resultType' => 'complete',
             'content' => [['type' => 'text', 'text' => "Finished streaming {$count} messages."]],
             'isError' => false,
+            '_meta' => [
+                'io.modelcontextprotocol/serverInfo' => [
+                    'name' => 'Laravel MCP Server',
+                    'version' => '0.0.1',
+                ],
+            ],
         ],
     ];
 
@@ -316,6 +473,13 @@ function parseJsonRpcMessagesFromSseStream(string $content): array
     return $messages;
 }
 
+function sseStream(array $frames): string
+{
+    return collect($frames)
+        ->map(fn (array $frame): string => 'data: '.json_encode($frame)."\n\n")
+        ->implode('');
+}
+
 function parseJsonRpcMessagesFromStdout(string $output): array
 {
     $jsonMessages = array_filter(explode("\n", trim($output)));
@@ -331,4 +495,16 @@ function parseJsonRpcMessagesFromStdout(string $output): array
     }
 
     return $messages;
+}
+
+function lockSharedFilesystem(): Closure
+{
+    $lock = fopen(sys_get_temp_dir().'/laravel-mcp-shared-filesystem.lock', 'c');
+
+    flock($lock, LOCK_EX);
+
+    return function () use ($lock): void {
+        flock($lock, LOCK_UN);
+        fclose($lock);
+    };
 }

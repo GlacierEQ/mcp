@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Laravel\Mcp\Server\Methods;
 
+use Exception;
 use Illuminate\Container\Container;
 use Illuminate\Support\Arr;
 use InvalidArgumentException;
@@ -35,6 +36,18 @@ class CompletionComplete implements Method
                 $request->id,
             );
         }
+
+        $request->validate([
+            'ref' => ['nullable', 'array'],
+            'ref.name' => ['nullable', 'string'],
+            'ref.uri' => ['nullable', 'string'],
+            'argument' => ['nullable', 'array'],
+            'argument.name' => ['nullable', 'string'],
+            'argument.value' => ['string'],
+            'context' => ['nullable', 'array'],
+            'context.arguments' => ['array'],
+            'context.arguments.*' => ['string'],
+        ]);
 
         $ref = $request->get('ref');
         $argument = $request->get('argument');
@@ -74,7 +87,11 @@ class CompletionComplete implements Method
 
         $contextArguments = Arr::get($request->get('context'), 'arguments', []);
 
-        $result = $this->invokeCompletion($primitive, $argumentName, $argumentValue, $contextArguments);
+        try {
+            $result = $this->invokeCompletion($primitive, $argumentName, $argumentValue, $contextArguments);
+        } catch (Exception) {
+            $result = CompletionResponse::empty();
+        }
 
         return JsonRpcResponse::result($request->id, [
             'completion' => $result->toArray(),

@@ -3,32 +3,11 @@
 declare(strict_types=1);
 
 use Laravel\Mcp\Client;
-use Laravel\Mcp\Client\Exceptions\ClientException;
 use Laravel\Mcp\Enums\ProtocolVersion;
+use Laravel\Mcp\Exceptions\ClientException;
 use Laravel\Mcp\Exceptions\JsonRpcException;
+use Laravel\Mcp\WebClient;
 use Tests\Fixtures\Client\FakeTransport;
-
-function initializeResponse(): string
-{
-    return json_encode([
-        'jsonrpc' => '2.0',
-        'id' => 1,
-        'result' => [
-            'protocolVersion' => '2025-11-25',
-            'capabilities' => new stdClass,
-            'serverInfo' => ['name' => 'Test Server', 'version' => '1.0.0'],
-        ],
-    ]);
-}
-
-function pingResponse(int $id): string
-{
-    return json_encode([
-        'jsonrpc' => '2.0',
-        'id' => $id,
-        'result' => new stdClass,
-    ]);
-}
 
 it('performs the initialize handshake on connect', function (): void {
     config(['app.name' => 'Acme MCP App']);
@@ -41,7 +20,7 @@ it('performs the initialize handshake on connect', function (): void {
 
     expect($transport->connected)->toBeTrue();
     expect($client->connected())->toBeTrue();
-    expect($client->initializeResult()?->protocolVersion)->toBe(ProtocolVersion::LATEST->value);
+    expect($client->initializeResult()?->protocolVersion)->toBe(ProtocolVersion::V2025_11_25->value);
     expect($client->initializeResult()?->serverInfo->name)->toBe('Test Server');
     expect($client->initializeResult()?->serverInfo->version)->toBe('1.0.0');
     expect($client->initializeResult()?->capabilities)->toBeArray();
@@ -50,12 +29,33 @@ it('performs the initialize handshake on connect', function (): void {
 
     $initialize = json_decode($transport->sent[0], true);
     expect($initialize['method'])->toBe('initialize');
-    expect($initialize['params']['protocolVersion'])->toBe(ProtocolVersion::LATEST->value);
+    expect($initialize['params']['protocolVersion'])->toBe(ProtocolVersion::V2025_11_25->value);
     expect($initialize['params']['clientInfo']['name'])->toBe('Acme MCP App');
 
     $initialized = json_decode($transport->sent[1], true);
     expect($initialized['method'])->toBe('notifications/initialized');
     expect($initialized)->not->toHaveKey('id');
+});
+
+it('disconnects when the server negotiates a version the client does not support', function (): void {
+    $transport = new FakeTransport;
+    $transport->responses[] = json_encode([
+        'jsonrpc' => '2.0',
+        'id' => 1,
+        'result' => [
+            'protocolVersion' => ProtocolVersion::V2024_11_05->value,
+            'capabilities' => new stdClass,
+            'serverInfo' => ['name' => 'Test Server', 'version' => '1.0.0'],
+        ],
+    ]);
+
+    $client = new Client($transport);
+
+    expect(function () use ($client): void {
+        $client->connect();
+    })->toThrow(ClientException::class, 'The server chose protocol version [2024-11-05]. This client supports [2025-11-25, 2025-06-18].');
+
+    expect($transport->connected)->toBeFalse();
 });
 
 it('pings the server', function (): void {
@@ -68,7 +68,7 @@ it('pings the server', function (): void {
 
     $ping = json_decode($transport->sent[2], true);
     expect($ping['method'])->toBe('ping');
-    expect($ping['id'])->toBe(2);
+    expect($ping['id'])->toBe(3);
 });
 
 it('lazily connects when ping is called first', function (): void {
@@ -219,6 +219,7 @@ it('throws when the response carries both result and error', function (): void {
 
 it('throws when the response carries neither result nor error', function (): void {
     $transport = new FakeTransport;
+    $transport->negotiates = true;
     $transport->responses[] = json_encode([
         'jsonrpc' => '2.0',
         'id' => 1,
@@ -244,15 +245,15 @@ it('throws when the error payload is not an object', function (): void {
         ->toThrow(ClientException::class, 'Invalid JSON-RPC error payload.');
 });
 
-it('throws when the initialize result is invalid', function (): void {
+it('throws when the initialize result is structurally invalid', function (): void {
     $transport = new FakeTransport;
     $transport->responses[] = json_encode([
         'jsonrpc' => '2.0',
         'id' => 1,
         'result' => [
-            'protocolVersion' => 'invalid',
+            'protocolVersion' => ProtocolVersion::V2025_11_25->value,
             'capabilities' => new stdClass,
-            'serverInfo' => ['name' => 'Test Server', 'version' => '1.0.0'],
+            'serverInfo' => ['version' => '1.0.0'],
         ],
     ]);
 
@@ -308,7 +309,7 @@ it('stores the full server info and instructions from initialize', function (): 
         'jsonrpc' => '2.0',
         'id' => 1,
         'result' => [
-            'protocolVersion' => ProtocolVersion::LATEST->value,
+            'protocolVersion' => ProtocolVersion::V2025_11_25->value,
             'capabilities' => new stdClass,
             'serverInfo' => [
                 'name' => 'ExampleServer',
@@ -347,7 +348,7 @@ it('parses icons with sizes and theme when the server includes them', function (
         'jsonrpc' => '2.0',
         'id' => 1,
         'result' => [
-            'protocolVersion' => ProtocolVersion::LATEST->value,
+            'protocolVersion' => ProtocolVersion::V2025_11_25->value,
             'capabilities' => new stdClass,
             'serverInfo' => [
                 'name' => 'ExampleServer',
@@ -376,4 +377,40 @@ it('times out when a stdio process stays silent', function (): void {
 
     expect(fn (): Client => $client->connect())
         ->toThrow(ClientException::class, 'Timed out while waiting for server response.');
+});
+
+it('preserves its shape across a serialize round-trip and wakes disconnected', function (): void {
+    config(['app.name' => 'Acme MCP App']);
+
+    $client = Client::local('node', ['server.js'])->withTimeout(12.5);
+
+    $payload = serialize($client);
+    $restored = unserialize($payload);
+
+    expect($restored)
+        ->toBeInstanceOf(Client::class)
+        ->and($restored->connected())->toBeFalse()
+        ->and($restored->__serialize())->toEqual($client->__serialize())
+        ->and($payload)
+        ->toContain('node')
+        ->not->toContain('Symfony\Component\Process');
+});
+
+it('restores the pinned protocol version across a serialize round-trip', function (): void {
+    $client = Client::web('https://mcp.test/mcp')->withProtocolVersion(ProtocolVersion::V2025_11_25);
+
+    $restored = unserialize(serialize($client));
+
+    expect($restored->__serialize()['protocolVersion'])->toBe(ProtocolVersion::V2025_11_25->value);
+});
+
+it('restores a web client transport across a serialize round-trip', function (): void {
+    $client = Client::web('https://mcp.test/mcp')->withToken('tok');
+
+    $restored = unserialize(serialize($client));
+
+    expect($restored)
+        ->toBeInstanceOf(WebClient::class)
+        ->and($restored->connected())->toBeFalse()
+        ->and($restored->withToken('rotated'))->toBe($restored);
 });

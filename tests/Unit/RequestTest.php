@@ -3,6 +3,7 @@
 use Illuminate\Foundation\Auth\User;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Validation\ValidationException;
+use Laravel\Mcp\Enums\MetaKey;
 use Laravel\Mcp\Request;
 
 it('may return all data', function (): void {
@@ -46,6 +47,39 @@ it('interact with data', function (): void {
         ->and($request->filled('country'))->toBeFalse()
         ->and($request->string('city')->value())->toBe('Wonderland')
         ->and($request->integer('city'))->toBe(0);
+});
+
+it('retrieves nested input using dot notation', function (): void {
+    $request = new Request([
+        'user' => [
+            'name' => 'Alice',
+            'email' => 'alice@example.com',
+        ],
+        'products' => [
+            ['name' => 'Widget'],
+            ['name' => 'Gadget'],
+        ],
+    ]);
+
+    expect($request->get('user.name'))->toBe('Alice')
+        ->and($request->get('user.missing', 'fallback'))->toBe('fallback')
+        ->and($request->get('products.0.name'))->toBe('Widget')
+        ->and($request->get('products.*.name'))->toBe(['Widget', 'Gadget'])
+        ->and($request->string('user.email')->value())->toBe('alice@example.com')
+        ->and($request->filled('user.name'))->toBeTrue()
+        ->and($request->filled('user.country'))->toBeFalse();
+});
+
+it('does not resolve literal dotted keys', function (): void {
+    $request = new Request([
+        'limit.items' => 5,
+        'limit' => ['items' => 10],
+    ]);
+
+    expect($request->get('limit.items'))->toBe(10)
+        ->and($request->get('limit.items', 'fallback'))->toBe(10)
+        ->and((new Request(['limit.items' => 5]))->get('limit.items'))->toBeNull()
+        ->and((new Request(['limit.items' => 5]))->all())->toBe(['limit.items' => 5]);
 });
 
 it('may be returned as array', function (): void {
@@ -118,7 +152,6 @@ it('throws ValidationException with custom messages and attributes', function ()
 it('can get uri when set via constructor', function (): void {
     $request = new Request(
         arguments: ['name' => 'Alice'],
-        sessionId: 'session-123',
         meta: ['key' => 'value'],
         uri: 'file://resources/example'
     );
@@ -129,7 +162,6 @@ it('can get uri when set via constructor', function (): void {
 it('returns null for uri when not set via constructor', function (): void {
     $request = new Request(
         arguments: ['name' => 'Alice'],
-        sessionId: 'session-123',
         meta: ['key' => 'value']
     );
 
@@ -138,8 +170,7 @@ it('returns null for uri when not set via constructor', function (): void {
 
 it('returns null for uri when explicitly set to null in constructor', function (): void {
     $request = new Request(
-        arguments: ['name' => 'Alice'],
-        uri: null
+        arguments: ['name' => 'Alice']
     );
 
     expect($request->uri())->toBeNull();
@@ -184,4 +215,16 @@ it('supports method chaining with merge and setUri', function (): void {
     expect($request->uri())->toBe('file://resources/test')
         ->and($request->get('name'))->toBe('Alice')
         ->and($request->get('age'))->toBe(30);
+});
+
+it('reports boolean client capabilities as declared', function (): void {
+    $request = new Request(meta: [
+        MetaKey::CLIENT_CAPABILITIES->value => ['roots' => ['listChanged' => true], 'sampling' => ['enabled' => false]],
+    ]);
+
+    expect($request->clientSupports('roots.listChanged'))->toBeTrue()
+        ->and($request->clientSupports('sampling.enabled'))->toBeFalse()
+        ->and($request->clientSupports('roots'))->toBeTrue()
+        ->and($request->clientSupports('elicitation'))->toBeFalse()
+        ->and((new Request)->clientSupports('roots'))->toBeFalse();
 });

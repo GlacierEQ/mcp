@@ -4,22 +4,33 @@ declare(strict_types=1);
 
 namespace Laravel\Mcp\Server;
 
+use Closure;
 use Illuminate\Container\Container;
 use Illuminate\Http\Response;
 use Illuminate\Routing\Route;
 use Illuminate\Support\Facades\Route as Router;
-use Illuminate\Support\Str;
+use Illuminate\Support\Traits\Macroable;
+use Laravel\Mcp\Client;
+use Laravel\Mcp\Client\ClientManager;
+use Laravel\Mcp\Client\OAuth\OAuthRouteRegistrar;
+use Laravel\Mcp\Client\OAuth\TokenSet;
 use Laravel\Mcp\Server;
 use Laravel\Mcp\Server\Contracts\Transport;
 use Laravel\Mcp\Server\Http\Controllers\OAuthRegisterController;
 use Laravel\Mcp\Server\Middleware\AddWwwAuthenticateHeader;
 use Laravel\Mcp\Server\Middleware\ReorderJsonAccept;
+use Laravel\Mcp\Server\Middleware\ValidateMcpHeaders;
+use Laravel\Mcp\Server\Middleware\ValidateOrigin;
 use Laravel\Mcp\Server\Transport\HttpTransport;
 use Laravel\Mcp\Server\Transport\StdioTransport;
 use Laravel\Passport\Passport;
 
 class Registrar
 {
+    use Macroable;
+
+    public const OAUTH_SCOPE = 'mcp:use';
+
     /** @var array<string, callable> */
     protected array $localServers = [];
 
@@ -32,19 +43,19 @@ class Registrar
     public function web(string $route, string $serverClass): Route
     {
         // https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#listening-for-messages-from-the-server
-        Router::get($route, fn (): Response => response('', 405)->header('Allow', 'POST'));
+        Router::get($route, fn (): Response => response('', 405)->header('Allow', 'POST'))
+            ->middleware(ValidateOrigin::class);
 
-        Router::delete($route, fn (): Response => response('', 405)->header('Allow', 'POST'));
+        Router::delete($route, fn (): Response => response('', 405)->header('Allow', 'POST'))
+            ->middleware(ValidateOrigin::class);
 
         $route = Router::post($route, static fn (): mixed => static::startServer(
             $serverClass,
-            static fn (): HttpTransport => new HttpTransport(
-                $request = request(),
-                // @phpstan-ignore-next-line
-                (string) $request->header('MCP-Session-Id')
-            ),
+            static fn (): HttpTransport => new HttpTransport(request()),
         ))->middleware([
+            ValidateOrigin::class,
             ReorderJsonAccept::class,
+            ValidateMcpHeaders::class,
             AddWwwAuthenticateHeader::class,
         ]);
 
@@ -60,9 +71,37 @@ class Registrar
      */
     public function local(string $handle, string $serverClass): void
     {
-        $this->localServers[$handle] = fn (): mixed => static::startServer($serverClass, fn (): StdioTransport => new StdioTransport(
-            Str::uuid()->toString(),
-        ));
+        $this->localServers[$handle] = fn (): mixed => static::startServer($serverClass, fn (): StdioTransport => new StdioTransport);
+    }
+
+    /**
+     * @param  Closure(): Client  $factory
+     */
+    public function registerClient(string $name, Closure $factory): void
+    {
+        $this->clientManager()->registerClient($name, $factory);
+    }
+
+    public function client(string $name): Client
+    {
+        return $this->clientManager()->client($name);
+    }
+
+    /**
+     * @param  Closure(string, TokenSet): mixed|array{0: class-string, 1: string}  $handler
+     * @param  array<int, string>|string  $middleware
+     * @param  array<string, mixed>  $clientMetadata
+     */
+    public function oAuthRoutesFor(
+        string $client,
+        Closure|array $handler,
+        array|string $middleware = 'web',
+        ?string $connectUri = null,
+        ?string $callbackUri = null,
+        ?string $clientMetadataUri = null,
+        array $clientMetadata = [],
+    ): void {
+        (new OAuthRouteRegistrar)->register($client, $handler, $middleware, $connectUri, $callbackUri, $clientMetadataUri, $clientMetadata);
     }
 
     public function getLocalServer(string $handle): ?callable
@@ -86,7 +125,7 @@ class Registrar
         );
     }
 
-    public function oauthRoutes(string $oauthPrefix = 'oauth'): void
+    public function oauthRoutes(string $oauthPrefix = 'oauth', bool $registration = true): void
     {
         static::ensureMcpScope();
         $hasExactProtectedResourceRoute = $this->hasGetRoute('.well-known/oauth-protected-resource');
@@ -102,7 +141,11 @@ class Registrar
                 ->name('mcp.oauth.authorization-server');
         }
 
-        Router::get('/.well-known/oauth-protected-resource/{path}', static fn (string $path) => response()->json(static::protectedResourceMetadata($path)))
+        Router::get('/.well-known/oauth-protected-resource/{path}', static function (Route $route) {
+            $path = $route->parameter('path');
+
+            return response()->json(static::protectedResourceMetadata(is_string($path) ? $path : ''));
+        })
             ->where('path', '.*')
             ->name('mcp.oauth.protected-resource.nested');
 
@@ -110,7 +153,10 @@ class Registrar
             ->where('path', '.*')
             ->name('mcp.oauth.authorization-server.nested');
 
-        Router::post($oauthPrefix.'/register', OAuthRegisterController::class);
+        if ($registration) {
+            Router::post($oauthPrefix.'/register', OAuthRegisterController::class)
+                ->name('mcp.oauth.register');
+        }
     }
 
     /**
@@ -118,16 +164,17 @@ class Registrar
      */
     protected static function authorizationServerMetadata(string $oauthPrefix): array
     {
-        return [
+        return array_filter([
             'issuer' => config('mcp.authorization_server') ?? url('/'),
             'authorization_endpoint' => route('passport.authorizations.authorize'),
             'token_endpoint' => route('passport.token'),
-            'registration_endpoint' => url($oauthPrefix.'/register'),
+            'registration_endpoint' => Router::has('mcp.oauth.register') ? route('mcp.oauth.register') : null,
             'response_types_supported' => ['code'],
             'code_challenge_methods_supported' => ['S256'],
-            'scopes_supported' => ['mcp:use'],
+            'scopes_supported' => [self::OAUTH_SCOPE],
             'grant_types_supported' => ['authorization_code', 'refresh_token'],
-        ];
+            'token_endpoint_auth_methods_supported' => ['none', 'client_secret_basic', 'client_secret_post'],
+        ], fn (mixed $value): bool => $value !== null);
     }
 
     /**
@@ -138,7 +185,7 @@ class Registrar
         return [
             'resource' => url('/'.$path),
             'authorization_servers' => [config('mcp.authorization_server') ?? url('/')],
-            'scopes_supported' => ['mcp:use'],
+            'scopes_supported' => [self::OAUTH_SCOPE],
         ];
     }
 
@@ -164,12 +211,17 @@ class Registrar
 
         $current = Passport::$scopes ?? [];
 
-        if (! array_key_exists('mcp:use', $current)) {
-            $current['mcp:use'] = 'Use MCP server';
+        if (! array_key_exists(self::OAUTH_SCOPE, $current)) {
+            $current[self::OAUTH_SCOPE] = 'Use MCP server';
             Passport::tokensCan($current);
         }
 
         return $current;
+    }
+
+    protected function clientManager(): ClientManager
+    {
+        return Container::getInstance()->make(ClientManager::class);
     }
 
     /**

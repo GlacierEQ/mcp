@@ -3,6 +3,8 @@
 declare(strict_types=1);
 
 use Illuminate\Container\Container;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
+use Laravel\Mcp\Enums\ErrorCode;
 use Laravel\Mcp\Exceptions\JsonRpcException;
 use Laravel\Mcp\Request;
 use Laravel\Mcp\Response;
@@ -59,6 +61,7 @@ it('returns a valid resource result for blob resources', function (): void {
 it('throws error when uri is missing', function (): void {
     $this->expectException(JsonRpcException::class);
     $this->expectExceptionMessage('Missing [uri] parameter.');
+    $this->expectExceptionCode(ErrorCode::INVALID_PARAMS->value);
 
     $readResource = new ReadResource;
     $context = $this->getServerContext();
@@ -74,6 +77,7 @@ it('throws error when uri is missing', function (): void {
 
 it('throws exception when resource is not found', function (): void {
     $this->expectException(JsonRpcException::class);
+    $this->expectExceptionCode(ErrorCode::INVALID_PARAMS->value);
 
     $readResource = new ReadResource;
     $context = $this->getServerContext();
@@ -85,6 +89,174 @@ it('throws exception when resource is not found', function (): void {
     );
 
     $readResource->handle($jsonRpcRequest, $context);
+});
+
+it('includes the requested uri in the not found error data', function (): void {
+    $jsonRpcRequest = new JsonRpcRequest(
+        id: 1,
+        method: 'resources/read',
+        params: ['uri' => 'file://resources/non-existent']
+    );
+
+    try {
+        (new ReadResource)->handle($jsonRpcRequest, $this->getServerContext());
+
+        $this->fail('Expected a JsonRpcException.');
+    } catch (JsonRpcException $jsonRpcException) {
+        expect($jsonRpcException->data())->toBe(['uri' => 'file://resources/non-existent']);
+    }
+});
+
+it('omits the error data when the uri is missing', function (): void {
+    $jsonRpcRequest = new JsonRpcRequest(id: 1, method: 'resources/read', params: []);
+
+    try {
+        (new ReadResource)->handle($jsonRpcRequest, $this->getServerContext());
+
+        $this->fail('Expected a JsonRpcException.');
+    } catch (JsonRpcException $jsonRpcException) {
+        expect($jsonRpcException->data())->toBeNull();
+    }
+});
+
+it('throws -32603 with exception message when ModelNotFoundException is thrown with APP_DEBUG true', function (): void {
+    config(['app.debug' => true]);
+
+    $resource = new class extends Resource
+    {
+        protected string $uri = 'file://resources/user-resource';
+
+        protected string $mimeType = 'text/plain';
+
+        public function handle(): string
+        {
+            throw new ModelNotFoundException('No query results for model [App\Models\User] 42.');
+        }
+    };
+
+    $readResource = new ReadResource;
+    $context = $this->getServerContext(['resources' => [$resource]]);
+    $jsonRpcRequest = new JsonRpcRequest(id: 1, method: 'resources/read', params: ['uri' => 'file://resources/user-resource']);
+
+    try {
+        $readResource->handle($jsonRpcRequest, $context);
+        $this->fail('Expected JsonRpcException to be thrown');
+    } catch (JsonRpcException $jsonRpcException) {
+        expect($jsonRpcException->getCode())->toBe(-32603)
+            ->and($jsonRpcException->getMessage())->toBe('No query results for model [App\Models\User] 42.');
+    }
+});
+
+it('throws -32603 with generic message when ModelNotFoundException is thrown with APP_DEBUG false', function (): void {
+    config(['app.debug' => false]);
+
+    $resource = new class extends Resource
+    {
+        protected string $uri = 'file://resources/user-resource';
+
+        protected string $mimeType = 'text/plain';
+
+        public function handle(): string
+        {
+            throw new ModelNotFoundException('No query results for model [App\Models\User] 42.');
+        }
+    };
+
+    $readResource = new ReadResource;
+    $context = $this->getServerContext(['resources' => [$resource]]);
+    $jsonRpcRequest = new JsonRpcRequest(id: 1, method: 'resources/read', params: ['uri' => 'file://resources/user-resource']);
+
+    try {
+        $readResource->handle($jsonRpcRequest, $context);
+        $this->fail('Expected JsonRpcException to be thrown');
+    } catch (JsonRpcException $jsonRpcException) {
+        expect($jsonRpcException->getCode())->toBe(-32603)
+            ->and($jsonRpcException->getMessage())->toBe('An internal server error occurred.');
+    }
+});
+
+it('throws -32603 when resource handler throws a generic exception', function (): void {
+    config(['app.debug' => true]);
+
+    $resource = new class extends Resource
+    {
+        protected string $uri = 'file://resources/failing-resource';
+
+        protected string $mimeType = 'text/plain';
+
+        public function handle(): string
+        {
+            throw new RuntimeException('Something went wrong internally.');
+        }
+    };
+
+    $readResource = new ReadResource;
+    $context = $this->getServerContext(['resources' => [$resource]]);
+    $jsonRpcRequest = new JsonRpcRequest(id: 1, method: 'resources/read', params: ['uri' => 'file://resources/failing-resource']);
+
+    try {
+        $readResource->handle($jsonRpcRequest, $context);
+        $this->fail('Expected JsonRpcException to be thrown');
+    } catch (JsonRpcException $jsonRpcException) {
+        expect($jsonRpcException->getCode())->toBe(-32603)
+            ->and($jsonRpcException->getMessage())->toContain('Something went wrong internally.');
+    }
+});
+
+it('includes exception message in resource -32603 when APP_DEBUG is true', function (): void {
+    config(['app.debug' => true]);
+
+    $resource = new class extends Resource
+    {
+        protected string $uri = 'file://resources/debug-resource';
+
+        protected string $mimeType = 'text/plain';
+
+        public function handle(): string
+        {
+            throw new RuntimeException('Debug this.');
+        }
+    };
+
+    $readResource = new ReadResource;
+    $context = $this->getServerContext(['resources' => [$resource]]);
+    $jsonRpcRequest = new JsonRpcRequest(id: 1, method: 'resources/read', params: ['uri' => 'file://resources/debug-resource']);
+
+    try {
+        $readResource->handle($jsonRpcRequest, $context);
+        $this->fail('Expected JsonRpcException to be thrown');
+    } catch (JsonRpcException $jsonRpcException) {
+        expect($jsonRpcException->getCode())->toBe(-32603)
+            ->and($jsonRpcException->getMessage())->toBe('Debug this.');
+    }
+});
+
+it('returns plain message in resource -32603 when APP_DEBUG is false', function (): void {
+    config(['app.debug' => false]);
+
+    $resource = new class extends Resource
+    {
+        protected string $uri = 'file://resources/plain-resource';
+
+        protected string $mimeType = 'text/plain';
+
+        public function handle(): string
+        {
+            throw new RuntimeException('Plain error message.');
+        }
+    };
+
+    $readResource = new ReadResource;
+    $context = $this->getServerContext(['resources' => [$resource]]);
+    $jsonRpcRequest = new JsonRpcRequest(id: 1, method: 'resources/read', params: ['uri' => 'file://resources/plain-resource']);
+
+    try {
+        $readResource->handle($jsonRpcRequest, $context);
+        $this->fail('Expected JsonRpcException to be thrown');
+    } catch (JsonRpcException $jsonRpcException) {
+        expect($jsonRpcException->getCode())->toBe(-32603)
+            ->and($jsonRpcException->getMessage())->toBe('An internal server error occurred.');
+    }
 });
 
 it('reads resource template by matching a URI pattern', function (): void {
@@ -200,7 +372,7 @@ it('extracts variables from URI template and passes to handler', function (strin
     ],
 ]);
 
-it('preserves sessionId and meta from the original request for template resources', function (): void {
+it('preserves meta from the original request for template resources', function (): void {
     $template = new class extends Resource implements HasUriTemplate
     {
         public function uriTemplate(): UriTemplate
@@ -211,7 +383,6 @@ it('preserves sessionId and meta from the original request for template resource
         public function handle(Request $request): Response
         {
             return Response::json([
-                'sessionId' => $request->sessionId(),
                 'meta' => $request->meta(),
                 'arguments' => $request->all(),
             ]);
@@ -222,7 +393,6 @@ it('preserves sessionId and meta from the original request for template resource
         'resources' => [$template],
     ]);
 
-    $sessionId = 'test-session-123';
     $meta = ['progressToken' => 'abc123'];
     $jsonRpcRequest = new JsonRpcRequest(
         id: 1,
@@ -232,7 +402,6 @@ it('preserves sessionId and meta from the original request for template resource
             'arguments' => ['format' => 'json'],
             '_meta' => $meta,
         ],
-        sessionId: $sessionId
     );
 
     $container = Container::getInstance();
@@ -245,8 +414,7 @@ it('preserves sessionId and meta from the original request for template resource
 
         $responseData = json_decode((string) $payload['result']['contents'][0]['text'], true);
 
-        expect($responseData['sessionId'])->toBe($sessionId)
-            ->and($responseData['meta'])->toBe($meta)
+        expect($responseData['meta'])->toBe($meta)
             ->and($responseData['arguments'])->toHaveKey('userId', '42')
             ->and($responseData['arguments'])->toHaveKey('format', 'json');
     } finally {
@@ -644,4 +812,24 @@ it('uri is correctly set and isolated for consecutive requests', function (strin
         'firstUri' => 'file://static/resource',
         'secondUri' => 'file://static/resource',
     ],
+]);
+
+it('rejects a wrongly typed uri parameter', function (mixed $uri): void {
+    $context = new ServerContext(
+        supportedProtocolVersions: ['2025-03-26'],
+        serverCapabilities: [],
+        implementation: new Implementation('Test Server', '1.0.0'),
+        instructions: 'Test instructions',
+        maxPaginationLength: 50,
+        defaultPaginationLength: 10,
+        tools: [],
+        resources: [],
+        prompts: [],
+    );
+
+    expect(fn (): mixed => (new ReadResource)->handle(new JsonRpcRequest(1, 'resources/read', ['uri' => $uri]), $context))
+        ->toThrow(JsonRpcException::class, 'The uri field must be a string.');
+})->with([
+    'array' => [['x']],
+    'int' => [1],
 ]);

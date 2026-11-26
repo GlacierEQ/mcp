@@ -7,11 +7,42 @@ use Laravel\Mcp\Server\Tool;
 use PHPUnit\Framework\AssertionFailedError;
 use PHPUnit\Framework\ExpectationFailedException;
 
+enum ReservationStep: string
+{
+    case Starting = 'starting';
+}
+
 class RestaurantT extends Server
 {
     protected array $tools = [
         ReservationTool::class,
+        SerializableNotificationTool::class,
+        ReservationProgressTool::class,
     ];
+}
+
+class ReservationProgressTool extends Tool
+{
+    public function handle(): Generator
+    {
+        yield Response::progress(1, total: 2, message: 'Checking tables');
+
+        yield Response::progress(2);
+
+        yield 'Your booking is confirmed!';
+    }
+}
+
+class SerializableNotificationTool extends Tool
+{
+    public function handle(): Generator
+    {
+        yield Response::notification('booking/step', ['step' => ReservationStep::Starting]);
+
+        yield Response::notification('booking/empty', []);
+
+        yield 'Your booking is confirmed!';
+    }
 }
 
 class ReservationTool extends Tool
@@ -70,3 +101,34 @@ it('may fail to assert a notification that was sent with wrong params', function
 
     $response->assertSentNotification('booking/starting', ['step' => 2]);
 })->throws(AssertionFailedError::class);
+
+it('serializes notification params before asserting', function (): void {
+    $response = RestaurantT::tool(SerializableNotificationTool::class);
+
+    $response->assertSentNotification('booking/step', ['step' => ReservationStep::Starting])
+        ->assertSentNotification('booking/step', ['step' => 'starting']);
+});
+
+it('may assert a notification that was sent with empty params', function (): void {
+    $response = RestaurantT::tool(SerializableNotificationTool::class);
+
+    $response->assertSentNotification('booking/empty', []);
+});
+
+it('may assert progress notifications got sent', function (): void {
+    $response = RestaurantT::tool(ReservationProgressTool::class);
+
+    $response->assertNotificationCount(2)
+        ->assertSentProgress(1, 2, 'Checking tables')
+        ->assertSentProgress(2);
+});
+
+it('may fail to assert progress that was not sent', function (array $expected): void {
+    $response = RestaurantT::tool(ReservationProgressTool::class);
+
+    $response->assertSentProgress(...$expected);
+})->with([
+    'wrong progress' => [[3]],
+    'missing total' => [[1]],
+    'wrong message' => [[1, 2, 'Seating guests']],
+])->throws(AssertionFailedError::class);

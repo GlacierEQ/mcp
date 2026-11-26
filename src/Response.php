@@ -6,6 +6,7 @@ namespace Laravel\Mcp;
 
 use Illuminate\Container\Container;
 use Illuminate\Filesystem\FilesystemAdapter;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Traits\Conditionable;
 use Illuminate\Support\Traits\Macroable;
@@ -18,6 +19,7 @@ use Laravel\Mcp\Server\Content\Blob;
 use Laravel\Mcp\Server\Content\Image;
 use Laravel\Mcp\Server\Content\Notification;
 use Laravel\Mcp\Server\Content\ResourceLink;
+use Laravel\Mcp\Server\Content\StructuredContentText;
 use Laravel\Mcp\Server\Content\Text;
 use Laravel\Mcp\Server\Contracts\Content;
 use Laravel\Mcp\Server\Resource;
@@ -42,6 +44,15 @@ class Response
     public static function notification(string $method, array $params = []): static
     {
         return new static(new Notification($method, $params));
+    }
+
+    public static function progress(int|float $progress, int|float|null $total = null, ?string $message = null): static
+    {
+        return static::notification('notifications/progress', Arr::whereNotNull([
+            'progress' => $progress,
+            'total' => $total,
+            'message' => $message,
+        ]));
     }
 
     public static function text(string $text): static
@@ -99,7 +110,7 @@ class Response
             throw new InvalidArgumentException("Invalid structured content: {$jsonException->getMessage()}", 0, $jsonException);
         }
 
-        $content = Response::text($json);
+        $content = new static(new StructuredContentText($json));
 
         return (new ResponseFactory($content))->withStructuredContent($response);
     }

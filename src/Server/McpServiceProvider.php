@@ -4,22 +4,30 @@ declare(strict_types=1);
 
 namespace Laravel\Mcp\Server;
 
+use Illuminate\Contracts\Http\Kernel as HttpKernelContract;
+use Illuminate\Foundation\Http\Kernel as HttpKernel;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\ServiceProvider;
+use Laravel\Mcp\Client\ClientManager;
 use Laravel\Mcp\Console\Commands\InspectorCommand;
 use Laravel\Mcp\Console\Commands\MakeAppResourceCommand;
 use Laravel\Mcp\Console\Commands\MakePromptCommand;
 use Laravel\Mcp\Console\Commands\MakeResourceCommand;
 use Laravel\Mcp\Console\Commands\MakeServerCommand;
+use Laravel\Mcp\Console\Commands\MakeSkillCommand;
 use Laravel\Mcp\Console\Commands\MakeToolCommand;
 use Laravel\Mcp\Console\Commands\StartCommand;
 use Laravel\Mcp\Request;
+use Laravel\Mcp\Server\Middleware\AddAuthorizationFramingHeaders;
+use Laravel\Mcp\Server\Middleware\AddWwwAuthenticateHeader;
 
 class McpServiceProvider extends ServiceProvider
 {
     public function register(): void
     {
         $this->app->singleton(Registrar::class, fn (): Registrar => new Registrar);
+
+        $this->app->singleton(ClientManager::class, fn (): ClientManager => new ClientManager);
 
         $this->app->singleton('mcp.sdk', fn (): string => (string) file_get_contents(__DIR__.'/../../resources/js/mcp-sdk.min.js'));
 
@@ -29,14 +37,26 @@ class McpServiceProvider extends ServiceProvider
     public function boot(): void
     {
         $this->registerMcpScope();
+        $this->registerGlobalMiddleware();
         $this->registerRoutes();
         $this->registerContainerCallbacks();
+        $this->registerClientDisconnect();
         $this->registerViews();
 
         if ($this->app->runningInConsole()) {
             $this->registerCommands();
             $this->registerPublishing();
         }
+    }
+
+    protected function registerGlobalMiddleware(): void
+    {
+        $this->callAfterResolving(HttpKernelContract::class, function (mixed $kernel): void {
+            if ($kernel instanceof HttpKernel) {
+                $kernel->pushMiddleware(AddWwwAuthenticateHeader::class);
+                $kernel->pushMiddleware(AddAuthorizationFramingHeaders::class);
+            }
+        });
     }
 
     protected function registerPublishing(): void
@@ -57,6 +77,8 @@ class McpServiceProvider extends ServiceProvider
             __DIR__.'/../../stubs/mcp-tool.stub' => base_path('stubs/mcp-tool.stub'),
             __DIR__.'/../../stubs/mcp-app-resource.stub' => base_path('stubs/mcp-app-resource.stub'),
             __DIR__.'/../../stubs/mcp-app-resource.view.stub' => base_path('stubs/mcp-app-resource.view.stub'),
+            __DIR__.'/../../stubs/mcp-skill.stub' => base_path('stubs/mcp-skill.stub'),
+            __DIR__.'/../../stubs/mcp-skill.md.stub' => base_path('stubs/mcp-skill.md.stub'),
         ], 'mcp-stubs');
 
         $this->publishes([
@@ -87,8 +109,16 @@ class McpServiceProvider extends ServiceProvider
                 $currentRequest = $app->make('mcp.request');
 
                 $request->setArguments($currentRequest->all());
-                $request->setSessionId($currentRequest->sessionId());
                 $request->setMeta($currentRequest->meta());
+            }
+        });
+    }
+
+    protected function registerClientDisconnect(): void
+    {
+        $this->app->terminating(function (): void {
+            if ($this->app->resolved(ClientManager::class)) {
+                $this->app->make(ClientManager::class)->disconnectAll();
             }
         });
     }
@@ -102,6 +132,7 @@ class McpServiceProvider extends ServiceProvider
             MakePromptCommand::class,
             MakeResourceCommand::class,
             MakeAppResourceCommand::class,
+            MakeSkillCommand::class,
             InspectorCommand::class,
         ]);
     }

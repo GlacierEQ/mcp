@@ -7,6 +7,7 @@ namespace Laravel\Mcp\Server\Testing;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Auth\Authenticatable;
 use InvalidArgumentException;
+use Laravel\Mcp\Enums\MetaKey;
 use Laravel\Mcp\Exceptions\JsonRpcException;
 use Laravel\Mcp\Server;
 use Laravel\Mcp\Server\Contracts\HasUriTemplate;
@@ -23,6 +24,11 @@ use Stringable;
 class PendingTestResponse
 {
     /**
+     * @var array<string, mixed>
+     */
+    protected array $clientCapabilities = [];
+
+    /**
      * @param  class-string<Server>  $serverClass
      */
     public function __construct(
@@ -30,6 +36,112 @@ class PendingTestResponse
         protected string $serverClass
     ) {
         //
+    }
+
+    public function tools(): TestListResponse
+    {
+        $server = $this->initializeServer();
+        $tools = [];
+        $cursor = null;
+
+        do {
+            $request = new JsonRpcRequest(
+                uniqid(),
+                'tools/list',
+                $cursor !== null ? ['cursor' => $cursor] : [],
+            );
+
+            $response = $this->executeRequest($server, $request);
+
+            if (! $response instanceof JsonRpcResponse) {
+                throw new InvalidArgumentException('Expected a JsonRpcResponse for [tools/list].');
+            }
+
+            $result = $response->toArray()['result'] ?? null;
+
+            if (! is_array($result) || ! is_array($result['tools'] ?? null)) {
+                throw new InvalidArgumentException('Invalid tools/list response from server.');
+            }
+
+            $tools = [...$tools, ...$result['tools']];
+            $cursor = is_string($result['nextCursor'] ?? null) ? $result['nextCursor'] : null;
+        } while ($cursor !== null);
+
+        return new TestListResponse($tools);
+    }
+
+    public function resources(): TestListResponse
+    {
+        $server = $this->initializeServer();
+        $resources = [];
+        $cursor = null;
+
+        do {
+            $request = new JsonRpcRequest(
+                uniqid(),
+                'resources/list',
+                $cursor !== null ? ['cursor' => $cursor] : [],
+            );
+
+            $response = $this->executeRequest($server, $request);
+
+            if (! $response instanceof JsonRpcResponse) {
+                throw new InvalidArgumentException('Expected a JsonRpcResponse for [resources/list].');
+            }
+
+            $result = $response->toArray()['result'] ?? null;
+
+            if (! is_array($result) || ! is_array($result['resources'] ?? null)) {
+                throw new InvalidArgumentException('Invalid resources/list response from server.');
+            }
+
+            $resources = [...$resources, ...$result['resources']];
+            $cursor = is_string($result['nextCursor'] ?? null) ? $result['nextCursor'] : null;
+        } while ($cursor !== null);
+
+        return new TestListResponse($resources);
+    }
+
+    /**
+     * @param  array<string, mixed>  $capabilities
+     */
+    public function withClientCapabilities(array $capabilities): static
+    {
+        $this->clientCapabilities = $capabilities;
+
+        return $this;
+    }
+
+    public function prompts(): TestListResponse
+    {
+        $server = $this->initializeServer();
+        $prompts = [];
+        $cursor = null;
+
+        do {
+            $request = new JsonRpcRequest(
+                uniqid(),
+                'prompts/list',
+                $cursor !== null ? ['cursor' => $cursor] : [],
+            );
+
+            $response = $this->executeRequest($server, $request);
+
+            if (! $response instanceof JsonRpcResponse) {
+                throw new InvalidArgumentException('Expected a JsonRpcResponse for [prompts/list].');
+            }
+
+            $result = $response->toArray()['result'] ?? null;
+
+            if (! is_array($result) || ! is_array($result['prompts'] ?? null)) {
+                throw new InvalidArgumentException('Invalid prompts/list response from server.');
+            }
+
+            $prompts = [...$prompts, ...$result['prompts']];
+            $cursor = is_string($result['nextCursor'] ?? null) ? $result['nextCursor'] : null;
+        } while ($cursor !== null);
+
+        return new TestListResponse($prompts);
     }
 
     /**
@@ -84,6 +196,7 @@ class PendingTestResponse
                 'context' => [
                     'arguments' => $currentArgs,
                 ],
+                '_meta' => $this->meta(),
             ],
         );
 
@@ -129,6 +242,14 @@ class PendingTestResponse
         return $server;
     }
 
+    /**
+     * @return array<string, mixed>
+     */
+    protected function meta(): array
+    {
+        return [MetaKey::CLIENT_CAPABILITIES->value => $this->clientCapabilities];
+    }
+
     protected function executeRequest(Server $server, JsonRpcRequest $request): mixed
     {
         try {
@@ -171,7 +292,11 @@ class PendingTestResponse
             $params['uri'] = $this->expandUriTemplate($primitive->uriTemplate(), $arguments);
         }
 
-        $request = new JsonRpcRequest(uniqid(), $method, $params);
+        $id = uniqid();
+
+        $params['_meta'] = [...$this->meta(), ...$params['_meta'] ?? [], 'progressToken' => $id];
+
+        $request = new JsonRpcRequest($id, $method, $params);
 
         $response = $this->executeRequest($server, $request);
 
